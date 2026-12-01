@@ -43,7 +43,29 @@ if ids is not None:
     print("Wykryte znaczniki ArUco:", detected_ids)
     print("Liczba znaczników:", len(detected_ids))
 
-    cv2.aruco.drawDetectedMarkers(image, corners, ids)
+
+# Rysowanie obramowania wykrytych znaczników
+cv2.aruco.drawDetectedMarkers(image, corners)
+
+# Wyświetlanie większego identyfikatora ArUco
+for marker_corners, marker_id in zip(corners, ids.flatten()):
+    points = marker_corners.reshape(4, 2)
+
+    x = int(points[:, 0].min())
+    y = max(55, int(points[:, 1].min()) - 15)
+
+    label = f"ID: {marker_id}"
+
+    # Czarne obramowanie tekstu dla czytelności
+    cv2.putText(image, label, (x, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1.8, (0, 0, 0), 7, cv2.LINE_AA)
+
+    # Biały napis
+    cv2.putText(image, label, (x, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1.8, (255, 255, 255), 3, cv2.LINE_AA)
+
 else:
     print("Nie wykryto żadnych znaczników ArUco")
 
