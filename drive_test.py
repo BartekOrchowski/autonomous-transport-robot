@@ -21,8 +21,8 @@ M2_FORWARD = 1
 
 SPEED = 40        # percentage, start gently
 PWM_FREQ = 200    # Hz, software PWM via RPi.GPIO
-MOVE_TIME = 5.0   # seconds per movement
-PAUSE_TIME = 1.0  # seconds between movements
+MOVE_TIME = 10.0   # seconds per movement
+PAUSE_TIME = 3.0  # seconds between movements
 
 MOTOR_PINS = (PWM_M1, IN_M1, PWM_M2, IN_M2)
 controllers = {}
@@ -50,7 +50,7 @@ def set_motor(pin_a, pin_b, direction):
 def drive(left, right):
     # Break before reversing or switching direction.
     stop_motors()
-    time.sleep(0.2)
+    time.sleep(5)
     set_motor(PWM_M1, IN_M1, left * M1_FORWARD)
     set_motor(PWM_M2, IN_M2, right * M2_FORWARD)
 
@@ -68,15 +68,15 @@ def main():
             controllers[pin] = controller
 
         sequence = (
-            ("FORWARD", 1, 1),
-            ("BACKWARD", -1, -1),
-            ("TURN RIGHT", 1, -1),
-            ("TURN LEFT", -1, 1),
+            ("FORWARD", 1, -1),
+            ("BACKWARD", -1, 1),
+            # ("TURN RIGHT", 1, -1),
+            # ("TURN LEFT", -1, 1),
         )
 
         print("DRV8833 drive test. Lift the wheels off the floor.", flush=True)
-        print("Starting in 3 seconds. Ctrl+C = stop.", flush=True)
-        time.sleep(3)
+        print("Starting in 5 seconds. Ctrl+C = stop.", flush=True)
+        time.sleep(5)
 
         for label, left, right in sequence:
             print(f"{label}: {MOVE_TIME:.0f} seconds", flush=True)
