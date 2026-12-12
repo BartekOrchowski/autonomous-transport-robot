@@ -19,10 +19,10 @@ IN_M2 = 22   # physical 15 - blue
 M1_FORWARD = 1
 M2_FORWARD = 1
 
-SPEED = 40        # percentage, start gently
+SPEED = 60        # percentage, start gently
 PWM_FREQ = 200    # Hz, software PWM via RPi.GPIO
 MOVE_TIME = 10.0   # seconds per movement
-PAUSE_TIME = 3.0  # seconds between movements
+PAUSE_TIME = 2.0  # seconds between movements
 
 MOTOR_PINS = (PWM_M1, IN_M1, PWM_M2, IN_M2)
 controllers = {}
@@ -50,7 +50,7 @@ def set_motor(pin_a, pin_b, direction):
 def drive(left, right):
     # Break before reversing or switching direction.
     stop_motors()
-    time.sleep(5)
+    time.sleep(1)
     set_motor(PWM_M1, IN_M1, left * M1_FORWARD)
     set_motor(PWM_M2, IN_M2, right * M2_FORWARD)
 
@@ -70,6 +70,8 @@ def main():
         sequence = (
             ("FORWARD", 1, -1),
             ("BACKWARD", -1, 1),
+            ("FORWARD", 1, -1),
+            ("BACKWARD", -1, 1)
             # ("TURN RIGHT", 1, -1),
             # ("TURN LEFT", -1, 1),
         )
