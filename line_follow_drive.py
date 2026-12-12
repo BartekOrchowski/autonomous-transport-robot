@@ -33,13 +33,17 @@ NEAR_ROI_BOTTOM = int(HEIGHT * 0.875)
 FAR_ROI_TOP = int(HEIGHT * 0.45)
 FAR_ROI_BOTTOM = int(HEIGHT * 0.575)
 MIN_AREA = 30
-MAX_THRESHOLD = 90  # Upper limit for the Otsu threshold (0-255)
+MAX_THRESHOLD = 70  # Upper limit for the Otsu threshold (0-255)
 KERNEL = np.ones((3, 3), np.uint8)
 HEADING_WEIGHT = 0.6
 
 MIN_LINE_WIDTH = 12
-MAX_LINE_WIDTH = 75
+MAX_NEAR_LINE_WIDTH = 90
+MAX_FAR_LINE_WIDTH = 100
 MIN_LINE_HEIGHT_RATIO = 0.60
+MAX_CENTROID_DISTANCE = 90
+FAR_FALLBACK_THRESHOLD = 95
+NEAR_FALLBACK_THRESHOLD =40
 
 # DRV8833 PIN CONFIGURATION
 LEFT_IN1 = 12
@@ -50,17 +54,20 @@ MOTOR_PINS = (LEFT_IN1, LEFT_IN2, RIGHT_IN1, RIGHT_IN2)
 PWM_FREQ = 200
 
 # CONTROLLER SETTINGS
-BASE_SPEED_LEFT = 25.0
-BASE_SPEED_RIGHT = 30.0
-KP = 0.00
+BASE_SPEED_LEFT = 30.0
+BASE_SPEED_RIGHT = 26.0
+KP = 0.2
 KI = 0.0
 MAX_CORRECTION = 16.0
 INTEGRAL_LIMIT = 5.0
-MAX_SAFE_ERROR = 100
+MAX_SAFE_ERROR = 150
 START_DELAY = 5.0
 LOG_INTERVAL = 0.5
 
 STEERING_SIGN = 1
+
+KD = 0.025
+MAX_DERIVATIVE = 8.0
 
 # DIAGNOSTIC SETTINGS
 DEBUG_FRAME_COUNT = 20
@@ -122,97 +129,116 @@ def read_frame(camera, timeout):
     return frame
 
 
-def detect_line(gray, roi_top, roi_bottom):
-    """Detect the darkest valid line contour."""
+def select_line_contour(blurred, mask, roi_top, roi_bottom,
+                        max_line_width, reference_x=None):
+    """Select the darkest valid contour consistent with the reference."""
+
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, KERNEL)
+
+    contours, _ = cv2.findContours(
+        mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    best_contour = None
+    best_point = None
+    best_intensity = float("inf")
+    roi_height = roi_bottom - roi_top
+
+    for contour in contours:
+        if cv2.contourArea(contour) <= MIN_AREA:
+            continue
+
+        _, _, w, h = cv2.boundingRect(contour)
+
+        if not MIN_LINE_WIDTH <= w <= max_line_width:
+            continue
+
+        if h < roi_height * MIN_LINE_HEIGHT_RATIO:
+            continue
+
+        moments = cv2.moments(contour)
+        if moments["m00"] <= 0:
+            continue
+
+        x = int(moments["m10"] / moments["m00"])
+        y = int(moments["m01"] / moments["m00"]) + roi_top
+
+        # Reject candidates inconsistent with the near line position.
+        if reference_x is not None:
+            if abs(x - reference_x) > MAX_CENTROID_DISTANCE:
+                continue
+
+        contour_mask = np.zeros_like(mask)
+        cv2.drawContours(contour_mask, [contour], -1, 255, -1)
+
+        mean_intensity = cv2.mean(blurred, mask=contour_mask)[0]
+
+        if mean_intensity < best_intensity:
+            best_intensity = mean_intensity
+            best_contour = contour
+            best_point = (x, y)
+
+    return best_point, mask, best_contour
+
+
+def detect_line(gray, roi_top, roi_bottom, reference_x=None):
+    """Detect the line, with an optional spatial constraint for Far ROI."""
 
     roi = gray[roi_top:roi_bottom, :]
     blurred = cv2.GaussianBlur(roi, (5, 5), 0)
 
-    # Adaptive threshold with an upper intensity limit
+    is_far = roi_top == FAR_ROI_TOP
+    max_line_width = (
+        MAX_FAR_LINE_WIDTH if is_far else MAX_NEAR_LINE_WIDTH
+    )
+
     otsu_threshold, mask = cv2.threshold(
-        blurred,
-        0,
-        255,
+        blurred, 0, 255,
         cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
     )
 
     if otsu_threshold > MAX_THRESHOLD:
         _, mask = cv2.threshold(
+            blurred, MAX_THRESHOLD, 255, cv2.THRESH_BINARY_INV
+        )
+
+    point, mask, contour = select_line_contour(
+        blurred, mask, roi_top, roi_bottom,
+        max_line_width, reference_x
+    )
+
+    # Retry only in Far ROI and only when Near ROI provides a reference.
+    # A fixed fallback threshold can recover tape rejected by Otsu.
+    if point is None and is_far and reference_x is not None:
+        _, fallback_mask = cv2.threshold(
+            blurred, FAR_FALLBACK_THRESHOLD, 255, cv2.THRESH_BINARY_INV
+        )
+
+        point, mask, contour = select_line_contour(
+            blurred, fallback_mask, roi_top, roi_bottom,
+            max_line_width, reference_x
+        )
+
+    # Retry Near ROI with a lower threshold to separate tape from shadows.
+    if point is None and not is_far:
+
+        _, fallback_mask = cv2.threshold(
             blurred,
-            MAX_THRESHOLD,
+            NEAR_FALLBACK_THRESHOLD,
             255,
             cv2.THRESH_BINARY_INV
         )
 
-    mask = cv2.morphologyEx(
-        mask,
-        cv2.MORPH_OPEN,
-        KERNEL
-    )
-
-    contours, _ = cv2.findContours(
-        mask,
-        cv2.RETR_EXTERNAL,
-        cv2.CHAIN_APPROX_SIMPLE
-    )
-
-    best_contour = None
-    best_intensity = float("inf")
-
-    roi_height = roi_bottom - roi_top
-
-    for contour in contours:
-
-        area = cv2.contourArea(contour)
-
-        if area <= MIN_AREA:
-            continue
-
-        x, y, w, h = cv2.boundingRect(contour)
-
-        # Reject objects outside the expected line width
-        if not MIN_LINE_WIDTH <= w <= MAX_LINE_WIDTH:
-            continue
-
-        # Reject contours with insufficient vertical coverage
-        if h < roi_height * MIN_LINE_HEIGHT_RATIO:
-            continue
-
-        # Calculate mean intensity inside the contour
-        contour_mask = np.zeros_like(mask)
-
-        cv2.drawContours(
-            contour_mask,
-            [contour],
-            -1,
-            255,
-            -1
+        point, mask, contour = select_line_contour(
+            blurred,
+            fallback_mask,
+            roi_top,
+            roi_bottom,
+            max_line_width,
+            reference_x
         )
 
-        mean_intensity = cv2.mean(
-            blurred,
-            mask=contour_mask
-        )[0]
-
-        # Prefer the darkest valid contour
-        if mean_intensity < best_intensity:
-
-            best_intensity = mean_intensity
-            best_contour = contour
-
-    if best_contour is None:
-        return None, mask, None
-
-    moments = cv2.moments(best_contour)
-
-    if moments["m00"] <= 0:
-        return None, mask, best_contour
-
-    x = int(moments["m10"] / moments["m00"])
-
-    y = int(moments["m01"] / moments["m00"]) + roi_top
-
-    return (x, y), mask, best_contour
+    return point, mask, contour
 
 
 def pi_controller(error, integral, dt):
@@ -349,6 +375,34 @@ def save_debug_frames(frames, stop_reason):
     print(f"Saved {len(rows)} diagnostic frames: {run_dir}", flush=True)
 
 
+def pd_controller(error, previous_error):
+    """Calculate steering correction with derivative damping."""
+
+    proportional = KP * error
+
+    if previous_error is None:
+        derivative = 0.0
+    else:
+        sample_time = 1.0 / FPS
+
+        derivative = KD * (
+            error - previous_error
+        ) / sample_time
+
+    derivative = clamp(
+        derivative,
+        -MAX_DERIVATIVE,
+        MAX_DERIVATIVE
+    )
+
+    correction = clamp(
+        proportional + derivative,
+        -MAX_CORRECTION,
+        MAX_CORRECTION
+    )
+
+    return correction, derivative
+
 def main(vision_only=False):
     camera = None
     left_pwm = None
@@ -393,6 +447,8 @@ def main(vision_only=False):
         camera = start_camera()
         warmup_end = time.monotonic() + CAMERA_WARMUP
 
+        previous_error = None
+
         while True:
             timeout = STARTUP_TIMEOUT if first_frame else FRAME_TIMEOUT
             frame = read_frame(camera, timeout)
@@ -417,7 +473,8 @@ def main(vision_only=False):
                 gray, NEAR_ROI_TOP, NEAR_ROI_BOTTOM
             )
             far, far_mask, far_c = detect_line(
-                gray, FAR_ROI_TOP, FAR_ROI_BOTTOM
+                gray, FAR_ROI_TOP, FAR_ROI_BOTTOM,
+                reference_x=None if near is None else near[0]
             )
 
             now = time.monotonic()
@@ -452,9 +509,16 @@ def main(vision_only=False):
                         integral = 0.0
                         control_dt = 0.0
 
-                    correction, integral = pi_controller(
-                        error, integral, control_dt
+                    if dt == 0.0:
+                        previous_error = None
+
+                    correction, derivative = pd_controller(
+                        error,
+                        previous_error
                     )
+
+                    previous_error = error
+
                     correction *= STEERING_SIGN
 
                     left_speed = clamp(BASE_SPEED_LEFT + correction, 0, 100)
