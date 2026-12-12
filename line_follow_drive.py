@@ -1,138 +1,88 @@
-"""Autonomous Transport Robot: Dual-ROI line following."""
+"""Autonomous Transport Robot: Dual-ROI line following with diagnostics."""
+
+import argparse
+import csv
+import os
+import select
+import subprocess
+import time
+from collections import deque
+from datetime import datetime
+from pathlib import Path
 
 import cv2
 import numpy as np
 import RPi.GPIO as GPIO
-import subprocess
-import time
-import os
-import select
-import argparse
 
-# Limit OpenCV overhead on a single-core Raspberry Pi Zero W
 cv2.setNumThreads(1)
 
-
-# ============================================================
 # CAMERA SETTINGS
-# ============================================================
-
 WIDTH = 320
 HEIGHT = 240
 FPS = 10
-
 Y_SIZE = WIDTH * HEIGHT
 FRAME_SIZE = Y_SIZE * 3 // 2
-
 CAMERA_CENTER = WIDTH // 2
-
 FRAME_TIMEOUT = 0.8
 STARTUP_TIMEOUT = 8.0
-
 CAMERA_WARMUP = 2.0
 
-# ============================================================
 # LINE DETECTION SETTINGS
-# ============================================================
-
-# Near ROI - lateral position
 NEAR_ROI_TOP = int(HEIGHT * 0.75)
 NEAR_ROI_BOTTOM = int(HEIGHT * 0.875)
-
-# Far ROI - heading estimation
 FAR_ROI_TOP = int(HEIGHT * 0.45)
 FAR_ROI_BOTTOM = int(HEIGHT * 0.575)
-
 MIN_AREA = 30
-
+MAX_THRESHOLD = 90  # Upper limit for the Otsu threshold (0-255)
 KERNEL = np.ones((3, 3), np.uint8)
-
 HEADING_WEIGHT = 0.6
 
+MIN_LINE_WIDTH = 12
+MAX_LINE_WIDTH = 75
+MIN_LINE_HEIGHT_RATIO = 0.60
 
-# ============================================================
 # DRV8833 PIN CONFIGURATION
-# ============================================================
-
 LEFT_IN1 = 12
 LEFT_IN2 = 27
-
 RIGHT_IN1 = 13
 RIGHT_IN2 = 22
-
-MOTOR_PINS = (
-    LEFT_IN1,
-    LEFT_IN2,
-    RIGHT_IN1,
-    RIGHT_IN2
-)
-
+MOTOR_PINS = (LEFT_IN1, LEFT_IN2, RIGHT_IN1, RIGHT_IN2)
 PWM_FREQ = 200
 
-
-# ============================================================
 # CONTROLLER SETTINGS
-# ============================================================
-
-BASE_SPEED_LEFT = 30.0
-BASE_SPEED_RIGHT = 26.0
-
-KP = 0.10
+BASE_SPEED_LEFT = 25.0
+BASE_SPEED_RIGHT = 30.0
+KP = 0.00
 KI = 0.0
-
 MAX_CORRECTION = 16.0
 INTEGRAL_LIMIT = 5.0
-
-MAX_SAFE_ERROR = 500
-
+MAX_SAFE_ERROR = 100
 START_DELAY = 5.0
 LOG_INTERVAL = 0.5
 
+STEERING_SIGN = 1
 
-# ============================================================
-# HELPER FUNCTIONS
-# ============================================================
+# DIAGNOSTIC SETTINGS
+DEBUG_FRAME_COUNT = 20
+IMAGE_DIR = Path(__file__).resolve().parent / "images"
+
 
 def clamp(value, minimum, maximum):
-    """Limit a value to the specified range."""
-
     return max(minimum, min(value, maximum))
 
 
-# ============================================================
-# MOTOR CONTROL
-# ============================================================
-
 def set_motor_speeds(left_pwm, right_pwm, left, right):
-    """Set independent forward motor duty cycles."""
-
-    left = clamp(left, 0, 100)
-    right = clamp(right, 0, 100)
-
     if left_pwm is not None:
-        left_pwm.ChangeDutyCycle(left)
-
+        left_pwm.ChangeDutyCycle(clamp(left, 0, 100))
     if right_pwm is not None:
-        right_pwm.ChangeDutyCycle(right)
+        right_pwm.ChangeDutyCycle(clamp(right, 0, 100))
 
 
 def stop_motors(left_pwm, right_pwm):
-    """Stop both motors in coast mode."""
+    set_motor_speeds(left_pwm, right_pwm, 0, 0)
 
-    if left_pwm is not None:
-        left_pwm.ChangeDutyCycle(0)
-
-    if right_pwm is not None:
-        right_pwm.ChangeDutyCycle(0)
-
-
-# ============================================================
-# CAMERA
-# ============================================================
 
 def start_camera():
-    """Start the camera in YUV420 streaming mode."""
-
     return subprocess.Popen(
         [
             "rpicam-vid",
@@ -151,203 +101,287 @@ def start_camera():
 
 
 def read_frame(camera, timeout):
-    """Read one complete camera frame with a timeout."""
-
     frame = bytearray()
-
     fd = camera.stdout.fileno()
-
     deadline = time.monotonic() + timeout
 
     while len(frame) < FRAME_SIZE:
-
         remaining = deadline - time.monotonic()
-
         if remaining <= 0:
             return None
 
-        readable, _, _ = select.select(
-            [fd], [], [], remaining
-        )
-
+        readable, _, _ = select.select([fd], [], [], remaining)
         if not readable:
             return None
 
-        chunk = os.read(
-            fd,
-            FRAME_SIZE - len(frame)
-        )
-
+        chunk = os.read(fd, FRAME_SIZE - len(frame))
         if not chunk:
             return None
-
         frame.extend(chunk)
 
     return frame
 
 
-# ============================================================
-# LINE DETECTION
-# ============================================================
-
 def detect_line(gray, roi_top, roi_bottom):
-    """Return line centroid inside the selected ROI."""
+    """Detect the darkest valid line contour."""
 
-    # Select region of interest
     roi = gray[roi_top:roi_bottom, :]
+    blurred = cv2.GaussianBlur(roi, (5, 5), 0)
 
-    # Reduce image noise
-    blurred = cv2.GaussianBlur(
-        roi,
-        (5, 5),
-        0
-    )
-
-    # Separate dark line from light background
-    _, mask = cv2.threshold(
+    # Adaptive threshold with an upper intensity limit
+    otsu_threshold, mask = cv2.threshold(
         blurred,
         0,
         255,
         cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
     )
 
-    # Remove small noise
+    if otsu_threshold > MAX_THRESHOLD:
+        _, mask = cv2.threshold(
+            blurred,
+            MAX_THRESHOLD,
+            255,
+            cv2.THRESH_BINARY_INV
+        )
+
     mask = cv2.morphologyEx(
         mask,
         cv2.MORPH_OPEN,
         KERNEL
     )
 
-    # Find contours
     contours, _ = cv2.findContours(
         mask,
         cv2.RETR_EXTERNAL,
         cv2.CHAIN_APPROX_SIMPLE
     )
 
-    # Ignore small contours
-    contours = [
-        contour for contour in contours
-        if cv2.contourArea(contour) > MIN_AREA
-    ]
+    best_contour = None
+    best_intensity = float("inf")
 
-    if not contours:
-        return None
+    roi_height = roi_bottom - roi_top
 
-    # Select largest contour
-    line = max(
-        contours,
-        key=cv2.contourArea
-    )
+    for contour in contours:
 
-    # Calculate centroid
-    moments = cv2.moments(line)
+        area = cv2.contourArea(contour)
+
+        if area <= MIN_AREA:
+            continue
+
+        x, y, w, h = cv2.boundingRect(contour)
+
+        # Reject objects outside the expected line width
+        if not MIN_LINE_WIDTH <= w <= MAX_LINE_WIDTH:
+            continue
+
+        # Reject contours with insufficient vertical coverage
+        if h < roi_height * MIN_LINE_HEIGHT_RATIO:
+            continue
+
+        # Calculate mean intensity inside the contour
+        contour_mask = np.zeros_like(mask)
+
+        cv2.drawContours(
+            contour_mask,
+            [contour],
+            -1,
+            255,
+            -1
+        )
+
+        mean_intensity = cv2.mean(
+            blurred,
+            mask=contour_mask
+        )[0]
+
+        # Prefer the darkest valid contour
+        if mean_intensity < best_intensity:
+
+            best_intensity = mean_intensity
+            best_contour = contour
+
+    if best_contour is None:
+        return None, mask, None
+
+    moments = cv2.moments(best_contour)
 
     if moments["m00"] <= 0:
-        return None
+        return None, mask, best_contour
 
-    x_line = int(
-        moments["m10"] / moments["m00"]
-    )
+    x = int(moments["m10"] / moments["m00"])
 
-    return x_line
+    y = int(moments["m01"] / moments["m00"]) + roi_top
 
+    return (x, y), mask, best_contour
 
-# ============================================================
-# PI CONTROLLER
-# ============================================================
 
 def pi_controller(error, integral, dt):
-    """Calculate steering correction with anti-windup."""
-
     proportional = KP * error
 
-    candidate_integral = clamp(
+    candidate = clamp(
         integral + KI * error * dt,
-        -INTEGRAL_LIMIT,
-        INTEGRAL_LIMIT
+        -INTEGRAL_LIMIT, INTEGRAL_LIMIT
     )
 
-    candidate_output = proportional + candidate_integral
+    output = proportional + candidate
 
-    # Prevent integration further into saturation
-    if candidate_output > MAX_CORRECTION and error > 0:
-        pass
-
-    elif candidate_output < -MAX_CORRECTION and error < 0:
-        pass
-
-    else:
-        integral = candidate_integral
+    if not (
+        (output > MAX_CORRECTION and error > 0)
+        or (output < -MAX_CORRECTION and error < 0)
+    ):
+        integral = candidate
 
     correction = clamp(
         proportional + integral,
-        -MAX_CORRECTION,
-        MAX_CORRECTION
+        -MAX_CORRECTION, MAX_CORRECTION
     )
 
     return correction, integral
 
 
-# ============================================================
-# MAIN CONTROL LOOP
-# ============================================================
+def draw_roi(preview, top, bottom, point, contour, color, label):
+    """Draw the actual selected contour and centroid."""
+
+    cv2.rectangle(preview, (0, top), (WIDTH - 1, bottom - 1), color, 1)
+    cv2.putText(
+        preview, label, (5, top - 4),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1
+    )
+
+    if contour is not None:
+        shifted = contour.copy()
+        shifted[:, :, 1] += top
+        cv2.drawContours(preview, [shifted], -1, color, 1)
+
+    if point is not None:
+        cv2.circle(preview, point, 4, color, -1)
+
+
+def save_debug_frames(frames, stop_reason):
+    """Render and save diagnostic images only after motor shutdown."""
+
+    if not frames:
+        print("No diagnostic frames captured.")
+        return
+
+    run_dir = IMAGE_DIR / datetime.now().strftime("run_%Y%m%d_%H%M%S_%f")
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    def put(image, text, x, y, color=(255, 255, 255)):
+        cv2.putText(
+            image, text, (x, y),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.43, color, 1
+        )
+
+    def fmt(value, signed=False):
+        if value is None:
+            return "N/A"
+        return f"{value:+d}" if signed else str(value)
+
+    rows = []
+
+    for record in frames:
+        data, gray, near, far, near_mask, far_mask, near_c, far_c = record
+
+        raw = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        preview = raw.copy()
+
+        cv2.line(
+            preview, (CAMERA_CENTER, 0),
+            (CAMERA_CENTER, HEIGHT - 1), (255, 255, 0), 1
+        )
+
+        draw_roi(
+            preview, NEAR_ROI_TOP, NEAR_ROI_BOTTOM,
+            near, near_c, (0, 255, 0), "NEAR"
+        )
+        draw_roi(
+            preview, FAR_ROI_TOP, FAR_ROI_BOTTOM,
+            far, far_c, (0, 165, 255), "FAR"
+        )
+
+        if near is not None and far is not None:
+            cv2.line(preview, near, far, (255, 0, 255), 1)
+
+        # Original frame + annotated frame + actual binary masks
+        panel = np.zeros((HEIGHT + 132, WIDTH * 2, 3), dtype=np.uint8)
+        panel[:HEIGHT, :WIDTH] = raw
+        panel[:HEIGHT, WIDTH:] = preview
+
+        put(panel, "RAW IMAGE", 5, 15, (0, 255, 255))
+        put(panel, "LINE DETECTION", WIDTH + 5, 15, (0, 255, 255))
+
+        put(panel, "NEAR MASK", 5, HEIGHT + 15)
+        put(panel, "FAR MASK", WIDTH + 5, HEIGHT + 15)
+
+        mask_y = HEIGHT + 20
+        panel[mask_y:mask_y + near_mask.shape[0], :WIDTH] = (
+            cv2.cvtColor(near_mask, cv2.COLOR_GRAY2BGR)
+        )
+        panel[mask_y:mask_y + far_mask.shape[0], WIDTH:] = (
+            cv2.cvtColor(far_mask, cv2.COLOR_GRAY2BGR)
+        )
+
+        put(panel, f"Frame {data['frame']:05d} | t={data['time_s']:.3f}s | "
+            f"{data['status']}", 5, HEIGHT + 66)
+        put(panel, f"Near: {fmt(data['near_error'], True)} px | "
+            f"Heading: {fmt(data['heading_error'], True)} px | "
+            f"Error: {fmt(data['error'], True)} px", 5, HEIGHT + 83)
+        put(panel, f"Correction: {data['correction']:+.2f} | "
+            f"L: {data['left_pwm']:.1f}% | R: {data['right_pwm']:.1f}%",
+            5, HEIGHT + 100)
+        put(panel, f"dt: {data['dt_s']:.3f}s | "
+            f"Vision: {data['vision_ms']:.1f}ms", 5, HEIGHT + 117)
+
+        filename = f"frame_{data['frame']:05d}.png"
+        if not cv2.imwrite(str(run_dir / filename), panel):
+            raise OSError(f"Could not save {filename}")
+
+        rows.append({"image": filename, **data})
+
+    with (run_dir / "diagnostics.csv").open("w", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    (run_dir / "stop_reason.txt").write_text(stop_reason + "\n")
+
+    print(f"Saved {len(rows)} diagnostic frames: {run_dir}", flush=True)
+
 
 def main(vision_only=False):
-
     camera = None
-
     left_pwm = None
     right_pwm = None
-
     initialized_pins = []
 
-    integral = 0.0
+    debug_frames = deque(maxlen=DEBUG_FRAME_COUNT)
 
+    integral = 0.0
     last_time = None
     last_output = 0.0
-
     first_frame = True
+    frame_number = 0
+    first_sample_time = None
+    stop_reason = "Program interrupted or failed"
 
     try:
-
-        # ----------------------------------------------------
-        # Initialize motor controller
-        # ----------------------------------------------------
-
         if not vision_only:
-
             GPIO.setmode(GPIO.BCM)
 
             for pin in MOTOR_PINS:
-
-                GPIO.setup(
-                    pin,
-                    GPIO.OUT,
-                    initial=GPIO.LOW
-                )
-
+                GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
                 initialized_pins.append(pin)
 
-            # Forward direction:
-            # Left:  GPIO12 PWM, GPIO27 LOW
-            # Right: GPIO22 PWM, GPIO13 LOW
-
-            left_pwm = GPIO.PWM(
-                LEFT_IN1,
-                PWM_FREQ
-            )
-
-            right_pwm = GPIO.PWM(
-                RIGHT_IN2,
-                PWM_FREQ
-            )
+            # Forward: GPIO12 and GPIO22 active
+            left_pwm = GPIO.PWM(LEFT_IN1, PWM_FREQ)
+            right_pwm = GPIO.PWM(RIGHT_IN2, PWM_FREQ)
 
             left_pwm.start(0)
             right_pwm.start(0)
 
         print("Autonomous Transport Robot")
-        print("Dual-ROI line following test")
+        print("Dual-ROI line following with diagnostics")
 
         if vision_only:
             print("VISION ONLY MODE - motors disabled")
@@ -356,240 +390,133 @@ def main(vision_only=False):
         print("Press Ctrl+C to stop")
 
         time.sleep(START_DELAY)
-
         camera = start_camera()
         warmup_end = time.monotonic() + CAMERA_WARMUP
 
-        # ----------------------------------------------------
-        # Main loop
-        # ----------------------------------------------------
-
         while True:
-
-            # 1. Read camera frame
-
-            timeout = (
-                STARTUP_TIMEOUT if first_frame
-                else FRAME_TIMEOUT
-            )
-
+            timeout = STARTUP_TIMEOUT if first_frame else FRAME_TIMEOUT
             frame = read_frame(camera, timeout)
 
             if frame is None:
-
                 stop_motors(left_pwm, right_pwm)
-
-                print(
-                    "Camera stream interrupted or timed out.",
-                    flush=True
-                )
-
+                stop_reason = "Camera stream interrupted or timed out"
+                print(stop_reason, flush=True)
                 break
 
             first_frame = False
 
-            # Discard frames during camera warm-up
             if time.monotonic() < warmup_end:
                 continue
 
-            # 2. Extract grayscale image
-
             vision_start = time.monotonic()
-
             gray = np.frombuffer(
-                frame,
-                dtype=np.uint8,
-                count=Y_SIZE
+                frame, dtype=np.uint8, count=Y_SIZE
             ).reshape(HEIGHT, WIDTH)
 
-            # 3. Detect line in near ROI
-
-            x_near = detect_line(
-                gray,
-                NEAR_ROI_TOP,
-                NEAR_ROI_BOTTOM
+            near, near_mask, near_c = detect_line(
+                gray, NEAR_ROI_TOP, NEAR_ROI_BOTTOM
             )
-
-            # 4. Detect line in far ROI
-
-            x_far = detect_line(
-                gray,
-                FAR_ROI_TOP,
-                FAR_ROI_BOTTOM
+            far, far_mask, far_c = detect_line(
+                gray, FAR_ROI_TOP, FAR_ROI_BOTTOM
             )
 
             now = time.monotonic()
+            vision_ms = (now - vision_start) * 1000
 
-            vision_time_ms = (
-                now - vision_start
-            ) * 1000
+            if first_sample_time is None:
+                first_sample_time = now
 
-            # 5. Handle line loss
-
-            if x_near is None or x_far is None:
-
-                stop_motors(left_pwm, right_pwm)
-
-                integral = 0.0
-                last_time = None
-
-                if vision_only:
-
-                    if now - last_output >= LOG_INTERVAL:
-
-                        print(
-                            f"LINE LOST | "
-                            f"Near: {x_near} | "
-                            f"Far: {x_far}",
-                            flush=True
-                        )
-
-                        last_output = now
-
-                    continue
-
-                print(
-                    f"LINE LOST | "
-                    f"Near: {x_near} | "
-                    f"Far: {x_far} | "
-                    f"MOTORS STOPPED",
-                    flush=True
-                )
-
-                break
-
-            # 6. Calculate lateral and heading errors
-
-            near_error = x_near - CAMERA_CENTER
-
-            heading_error = x_far - x_near
-
-            error = round(
-                near_error
-                + HEADING_WEIGHT * heading_error
-            )
-
-            # 7. Safety check
-
-            if (
-                abs(near_error) > MAX_SAFE_ERROR
-                or abs(error) > MAX_SAFE_ERROR
-            ):
-
-                stop_motors(left_pwm, right_pwm)
-
-                integral = 0.0
-                last_time = None
-
-                if vision_only:
-
-                    if now - last_output >= LOG_INTERVAL:
-
-                        print(
-                            f"ERROR OUT OF RANGE | "
-                            f"Near: {near_error:+d} | "
-                            f"Combined: {error:+d}",
-                            flush=True
-                        )
-
-                        last_output = now
-
-                    continue
-
-                print(
-                    f"SAFETY STOP | "
-                    f"Near: {near_error:+d} px | "
-                    f"Combined: {error:+d} px",
-                    flush=True
-                )
-
-                break
-
-            # 8. Calculate control loop time
-
-            if last_time is None:
-
-                dt = 0.0
-
-            else:
-
-                dt = now - last_time
-
+            frame_number += 1
+            dt = 0.0 if last_time is None else now - last_time
             last_time = now
 
-            # Reset integral after an unusually long delay
+            near_error = None if near is None else near[0] - CAMERA_CENTER
+            far_error = None if far is None else far[0] - CAMERA_CENTER
+            heading_error = None
+            error = None
+            correction = 0.0
+            left_speed = right_speed = 0.0
+            status = "VISION ONLY" if vision_only else "TRACKING"
 
-            if dt > 0.5:
+            if near is None or far is None:
+                status = "LINE LOST"
+            else:
+                heading_error = far[0] - near[0]
+                error = round(near_error + HEADING_WEIGHT * heading_error)
 
+                if abs(near_error) > MAX_SAFE_ERROR or abs(error) > MAX_SAFE_ERROR:
+                    status = "SAFETY STOP"
+                else:
+                    control_dt = dt
+                    if dt > 0.5:
+                        integral = 0.0
+                        control_dt = 0.0
+
+                    correction, integral = pi_controller(
+                        error, integral, control_dt
+                    )
+                    correction *= STEERING_SIGN
+
+                    left_speed = clamp(BASE_SPEED_LEFT + correction, 0, 100)
+                    right_speed = clamp(BASE_SPEED_RIGHT - correction, 0, 100)
+
+            failed = status in ("LINE LOST", "SAFETY STOP")
+
+            if failed:
+                stop_motors(left_pwm, right_pwm)
                 integral = 0.0
-                dt = 0.0
+                last_time = None
+            elif not vision_only:
+                set_motor_speeds(left_pwm, right_pwm, left_speed, right_speed)
 
-            # 9. Calculate steering correction
+            # Only copy small arrays into RAM while the robot is running.
+            # PWM values are requested duty cycles; vision-only applies none.
+            data = {
+                "frame": frame_number,
+                "time_s": round(now - first_sample_time, 4),
+                "status": status,
+                "x_near": None if near is None else near[0],
+                "x_far": None if far is None else far[0],
+                "near_error": near_error,
+                "far_error": far_error,
+                "heading_error": heading_error,
+                "error": error,
+                "correction": round(correction, 3),
+                "left_pwm": round(left_speed, 3),
+                "right_pwm": round(right_speed, 3),
+                "dt_s": round(dt, 4),
+                "vision_ms": round(vision_ms, 2)
+            }
 
-            correction, integral = pi_controller(
-                error,
-                integral,
-                dt
-            )
+            debug_frames.append((
+                data, gray.copy(), near, far,
+                near_mask, far_mask, near_c, far_c
+            ))
 
-            # 10. Calculate motor duty cycles
-
-            left_speed = clamp(
-                BASE_SPEED_LEFT + correction,
-                0,
-                100
-            )
-
-            right_speed = clamp(
-                BASE_SPEED_RIGHT - correction,
-                0,
-                100
-            )
-
-            # 11. Update motors
-
-            if not vision_only:
-
-                set_motor_speeds(
-                    left_pwm,
-                    right_pwm,
-                    left_speed,
-                    right_speed
-                )
-
-            # 12. Diagnostic output
+            if failed and not vision_only:
+                stop_reason = f"{status} | Near: {near_error} | Error: {error}"
+                print(stop_reason, flush=True)
+                break
 
             if now - last_output >= LOG_INTERVAL:
-
                 print(
-                    f"Near: {near_error:+4d} | "
-                    f"Heading: {heading_error:+4d} | "
-                    f"Error: {error:+4d} | "
-                    f"P: {KP * error:+6.2f} | "
-                    f"I: {integral:+5.2f} | "
-                    f"Correction: {correction:+6.2f} | "
-                    f"L: {left_speed:5.1f}% | "
-                    f"R: {right_speed:5.1f}% | "
-                    f"dt: {dt:.3f}s | "
-                    f"Vision: {vision_time_ms:.1f}ms",
+                    f"{status} | Near: {near_error} | Heading: {heading_error} | "
+                    f"Error: {error} | Correction: {correction:+.2f} | "
+                    f"L: {left_speed:.1f}% | R: {right_speed:.1f}% | "
+                    f"dt: {dt:.3f}s | Vision: {vision_ms:.1f}ms",
                     flush=True
                 )
-
                 last_output = now
 
     except KeyboardInterrupt:
-
-        print("\nLine following interrupted.")
+        stop_reason = "Manual stop (Ctrl+C)"
+        print("\nLine following interrupted.", flush=True)
 
     finally:
-
-        # Stop motors before shutting down camera
-
         stop_motors(left_pwm, right_pwm)
 
         if left_pwm is not None:
             left_pwm.stop()
-
         if right_pwm is not None:
             right_pwm.stop()
 
@@ -597,45 +524,31 @@ def main(vision_only=False):
             GPIO.output(pin, GPIO.LOW)
 
         if initialized_pins:
-
             GPIO.cleanup(initialized_pins)
-
-            print("Motors stopped.")
-            print("GPIO cleaned up.")
-
-        # Stop camera
+            print("Motors stopped; GPIO cleaned up.", flush=True)
 
         if camera is not None:
-
             camera.terminate()
             camera.stdout.close()
-
             try:
-
                 camera.wait(timeout=3)
-
             except subprocess.TimeoutExpired:
-
                 camera.kill()
                 camera.wait()
+            print("Camera stopped.", flush=True)
 
-            print("Camera stopped.")
+        # No image conversion, drawing or disk writes before this point.
+        try:
+            save_debug_frames(debug_frames, stop_reason)
+        except OSError as exc:
+            print(f"Diagnostic save failed: {exc}", flush=True)
 
-
-# ============================================================
-# ENTRY POINT
-# ============================================================
 
 if __name__ == "__main__":
-
     parser = argparse.ArgumentParser()
-
     parser.add_argument(
-        "--vision-only",
-        action="store_true",
+        "--vision-only", action="store_true",
         help="Disable motors and test line detection only."
     )
-
     args = parser.parse_args()
-
     main(vision_only=args.vision_only)
