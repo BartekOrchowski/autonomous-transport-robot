@@ -29,3 +29,4 @@ env/
 Thumbs.db
 # Camera captures
 /images/
+images/run_*/
